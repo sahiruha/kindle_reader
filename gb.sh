@@ -1,0 +1,180 @@
+#!/bin/bash
+# 目的: Kindleウィンドウ領域を自動取得してスクリーンショットを連続保存。
+#       高速モード（縮小サムネイルでハッシュ）やページ送りキー指定、領域トリムをサポート。
+#       変更: Kindle前面化の直後のみ ESC を送信。各ページ送り直前の ESC は送らない。
+
+set -euo pipefail
+
+# ==== デフォルト設定 ====
+MAX_SAVE=3000        # -n: 保存上限（ユニーク画像枚数）
+THRESHOLD=2          # -t: 同一画像連続回数で停止
+INTERVAL=0.15        # -i: ページ送り後の待機秒
+OUTDIR=""
+FAST_HASH=0          # -f: 高速ハッシュモード（縮小してmd5）
+KEYCODE=49           # -k: ページ送りに使う key code（124 = 右矢印, 49 = スペース）
+TRIM=0               # -c: キャプチャ領域を四方からトリムするピクセル数（例 20）
+THUMB_MAX=128        # サムネイル最大辺(px) （高速ハッシュ時）
+JPEG_QUALITY=70      # -q: JPEG画質 (1-100, default ${JPEG_QUALITY})
+
+usage() {
+  cat <<USAGE
+使い方: $0 [-n max_save] [-t threshold] [-i interval] [-o outdir] [-f] [-k keycode] [-c trim_px] [-q quality]
+  -n: 保存上限 (default ${MAX_SAVE})
+  -t: 同一画像連続回数で停止 (default ${THRESHOLD})
+  -i: 待機秒 (default ${INTERVAL})
+  -o: 出力先ディレクトリ
+  -f: 高速ハッシュを有効 (縮小サムネイルで md5)
+  -k: ページ送り key code (default ${KEYCODE})
+  -c: キャプチャ領域を四方からトリムする px (default ${TRIM})
+  -q: JPEG画質 (1-100, default ${JPEG_QUALITY})
+USAGE
+}
+
+while getopts "n:t:i:o:fk:c:q:h" opt; do
+  case "$opt" in
+    n) MAX_SAVE="${OPTARG}" ;;
+    t) THRESHOLD="${OPTARG}" ;;
+    i) INTERVAL="${OPTARG}" ;;
+    o) OUTDIR="${OPTARG}" ;;
+    f) FAST_HASH=1 ;;
+    k) KEYCODE="${OPTARG}" ;;
+    c) TRIM="${OPTARG}" ;;
+    q) JPEG_QUALITY="${OPTARG}" ;;
+    h) usage; exit 0 ;;
+  esac
+done
+
+# JPEG画質のバリデーション
+if ! [[ "$JPEG_QUALITY" =~ ^[0-9]+$ ]] || [ "$JPEG_QUALITY" -lt 1 ] || [ "$JPEG_QUALITY" -gt 100 ]; then
+  echo "エラー: JPEG画質は1-100の範囲で指定してください。" >&2
+  exit 1
+fi
+
+timestamp() { date +%Y%m%d_%H%M%S; }
+
+echo "=== Kindle自動スクリーンショット開始 ==="
+echo "設定: MAX_SAVE=${MAX_SAVE}, THRESHOLD=${THRESHOLD}, INTERVAL=${INTERVAL}, FAST_HASH=${FAST_HASH}, KEYCODE=${KEYCODE}, TRIM=${TRIM}, JPEG_QUALITY=${JPEG_QUALITY}"
+
+# Kindle を前面に
+open -a "Amazon Kindle" || true
+sleep 2
+osascript -e 'tell application "System Events" to tell process "Amazon Kindle" to set frontmost to true' || true
+sleep 0.6
+
+# 初回のみ ESC（ダイアログ等を閉じる / key code 53 = ESC）
+osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+sleep 0.1
+
+# ウィンドウ矩形取得
+get_rect_raw() {
+  osascript <<'APPLES' 2>/dev/null || true
+tell application "System Events" to tell process "Amazon Kindle"
+  set {xPos, yPos} to position of window 1
+  set {w, h} to size of window 1
+  return (xPos as text) & " " & (yPos as text) & " " & (w as text) & " " & (h as text)
+end tell
+APPLES
+}
+
+get_rect_fallback() {
+  osascript -e 'tell application "System Events" to tell process "Amazon Kindle" to get {position, size} of window 1' 2>/dev/null \
+  | sed -E 's/[^0-9]+/ /g' | awk '{print $1,$2,$3,$4}'
+}
+
+RAW="$(get_rect_raw)"
+if [[ ! "$RAW" =~ ^[0-9]+[[:space:]][0-9]+[[:space:]][0-9]+[[:space:]][0-9]+$ ]]; then
+  RAW="$(get_rect_fallback)"
+fi
+
+read X Y W H <<< "$RAW"
+
+if ! [[ "$X" =~ ^[0-9]+$ && "$Y" =~ ^[0-9]+$ && "$W" =~ ^[0-9]+$ && "$H" =~ ^[0-9]+$ ]]; then
+  echo "ウィンドウ情報の取得に失敗（RAW='$RAW'）。アクセシビリティ権限やKindle起動状態を確認してください。" >&2
+  exit 1
+fi
+
+# トリム適用
+if (( TRIM > 0 )); then
+  X=$((X + TRIM))
+  Y=$((Y + TRIM))
+  W=$((W - TRIM*2))
+  H=$((H - TRIM*2))
+  if (( W <= 0 || H <= 0 )); then
+    echo "トリム値が大きすぎます。終了。" >&2
+    exit 1
+  fi
+fi
+
+echo "領域: x=${X}, y=${Y}, w=${W}, h=${H}"
+
+# 出力ディレクトリ
+if [[ -z "$OUTDIR" ]]; then
+  OUTDIR="${HOME}/Desktop/KindleCaps_$(timestamp)"
+fi
+mkdir -p "$OUTDIR"
+echo "出力先: $OUTDIR"
+
+# 内部状態
+prev_hash=""
+same_count=0
+saved=0
+tmp_jpg="$(mktemp -t kindle_cap_XXXXXX).jpg"
+tmp_thumb="$(mktemp -t kindle_thumb_XXXXXX)"
+
+cleanup() { rm -f "$tmp_jpg" "$tmp_thumb" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+# JPEG画質調整関数
+adjust_jpeg_quality() {
+  local input="$1"
+  local output="$2"
+  local quality="$3"
+  sips -s format jpeg -s formatOptions "${quality}" "${input}" --out "${output}" >/dev/null 2>&1
+}
+
+# ハッシュ計算（高速モード対応）
+hash_of_last_capture() {
+  if (( FAST_HASH == 1 )); then
+    local thumb="${tmp_thumb}.jpg"
+    sips -Z ${THUMB_MAX} "$tmp_jpg" --out "$thumb" >/dev/null 2>&1 || cp "$tmp_jpg" "$thumb"
+    md5 -q "$thumb"
+  else
+    md5 -q "$tmp_jpg"
+  fi
+}
+
+# メインループ
+while (( saved < MAX_SAVE )); do
+  # キャプチャ
+  screencapture -x -t jpg -R${X},${Y},${W},${H} "$tmp_jpg" || { echo "screencapture 失敗"; break; }
+
+  cur_hash="$(hash_of_last_capture)"
+
+  if [[ "$cur_hash" == "$prev_hash" && -n "$prev_hash" ]]; then
+    ((same_count++))
+    echo "重複検知: ${same_count}/${THRESHOLD}"
+    if (( same_count >= THRESHOLD )); then
+      echo "同一画像が連続で${THRESHOLD}回。終了します。"
+      break
+    fi
+  else
+    same_count=0
+    ((saved++))
+    out="${OUTDIR}/kindle_${saved}_$(timestamp).jpg"
+    adjust_jpeg_quality "$tmp_jpg" "$out" "$JPEG_QUALITY"
+    echo "[${saved}] 保存: $(basename "$out") (画質: ${JPEG_QUALITY})"
+  fi
+
+  # ページ送り（例: 49=スペース, 124=右矢印）
+  osascript -e "tell application \"System Events\" to key code ${KEYCODE}" >/dev/null 2>&1 || true
+
+  prev_hash="$cur_hash"
+  sleep "$INTERVAL"
+done
+
+echo "=== 完了: 保存 ${saved} 枚 ==="
+afplay "levelup.mp3" >/dev/null 2>&1 & disown
+
+sleep 2
+echo "=== rename実行"
+./rename.sh
