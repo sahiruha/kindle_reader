@@ -95,9 +95,11 @@ fi
 
 read X Y W H <<< "$RAW"
 
-# クリック位置の基準となるウィンドウ左上座標を保持
+# クリック位置の基準となるウィンドウ左上座標と元のウィンドウサイズを保持
 WIN_X="$X"
 WIN_Y="$Y"
+WIN_W="$W"
+WIN_H="$H"
 
 if ! [[ "$X" =~ ^[0-9]+$ && "$Y" =~ ^[0-9]+$ && "$W" =~ ^[0-9]+$ && "$H" =~ ^[0-9]+$ ]]; then
   echo "ウィンドウ情報の取得に失敗（RAW='$RAW'）。アクセシビリティ権限やKindle起動状態を確認してください。" >&2
@@ -125,6 +127,9 @@ CLICK1_Y=$((WIN_Y + 343))
 # クリック2（リネーム後の復帰用）: +27, +41
 CLICK2_X=$((WIN_X + 27))
 CLICK2_Y=$((WIN_Y + 41))
+# 「キャンセル」ボタン想定位置（Kindleウィンドウ右上から X:-50, Y:+93）
+CANCEL_X=$((WIN_X + WIN_W - 50))
+CANCEL_Y=$((WIN_Y + 93))
 
 # 内部状態
 prev_hash=""
@@ -176,6 +181,21 @@ USER_OUTDIR="$OUTDIR"
 session=1
 while :; do
   echo "=== セッション ${session} 開始 ==="
+
+  # セッション開始時: 画面OCRで「キャンセル」を検出したら右上オフセット位置をクリック
+  tmp_cancel_png="$(mktemp -t kindle_cancel_XXXXXX).png"
+  if screencapture -x -t png -R${X},${Y},${W},${H} "$tmp_cancel_png" >/dev/null 2>&1; then
+    if [[ -x ./ocr ]]; then
+      if ./ocr "$tmp_cancel_png" | grep -q 'キャンセル'; then
+        echo "OCR検出: キャンセル → 指定位置をクリックします"
+        move_and_click ${CANCEL_X} ${CANCEL_Y}
+        sleep 0.5
+      fi
+    else
+      echo "警告: ./ocr が見つからないためキャンセル判定をスキップします。" >&2
+    fi
+  fi
+  rm -f "$tmp_cancel_png" >/dev/null 2>&1 || true
 
   # 起動後Kindle書籍クリック この後DLが始まる想定（BASEから +93, +343）
   move_and_click ${CLICK1_X} ${CLICK1_Y}
