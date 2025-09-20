@@ -190,6 +190,10 @@ while :; do
         echo "OCR検出: キャンセル → 指定位置をクリックします"
         move_and_click ${CANCEL_X} ${CANCEL_Y}
         sleep 0.5
+        # キャンセルを処理したらセッション先頭に戻る
+        rm -f "$tmp_cancel_png" >/dev/null 2>&1 || true
+        echo "キャンセル処理: セッションをリトライします"
+        continue
       fi
     else
       echo "警告: ./ocr が見つからないためキャンセル判定をスキップします。" >&2
