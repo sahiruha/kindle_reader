@@ -1,7 +1,8 @@
 #!/bin/bash
 # 目的: Kindleウィンドウ領域を自動取得してスクリーンショットを連続保存。
 #       高速モード（縮小サムネイルでハッシュ）やページ送りキー指定、領域トリムをサポート。
-#       変更: Kindle前面化の直後のみ ESC を送信。各ページ送り直前の ESC は送らない。
+#       クリック座標は「Kindleウィンドウの左上座標」を基準に相対オフセットで算出。
+#       ESC送信は: 初回前面化直後、各セッション開始時（CLICK1後）、リネーム後に実施。
 
 set -euo pipefail
 
@@ -65,6 +66,12 @@ sleep 0.6
 osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
 sleep 0.1
 
+# cliclick が必要（座標クリック）
+if ! command -v cliclick >/dev/null 2>&1; then
+  echo "エラー: cliclick が見つかりません。'brew install cliclick' でインストールしてください。" >&2
+  exit 1
+fi
+
 # ウィンドウ矩形取得
 get_rect_raw() {
   osascript <<'APPLES' 2>/dev/null || true
@@ -88,12 +95,16 @@ fi
 
 read X Y W H <<< "$RAW"
 
+# クリック位置の基準となるウィンドウ左上座標を保持
+WIN_X="$X"
+WIN_Y="$Y"
+
 if ! [[ "$X" =~ ^[0-9]+$ && "$Y" =~ ^[0-9]+$ && "$W" =~ ^[0-9]+$ && "$H" =~ ^[0-9]+$ ]]; then
   echo "ウィンドウ情報の取得に失敗（RAW='$RAW'）。アクセシビリティ権限やKindle起動状態を確認してください。" >&2
   exit 1
 fi
 
-# トリム適用
+# トリム適用（キャプチャ領域のみ。クリック基準はWIN_X/WIN_Y）
 if (( TRIM > 0 )); then
   X=$((X + TRIM))
   Y=$((Y + TRIM))
@@ -107,12 +118,13 @@ fi
 
 echo "領域: x=${X}, y=${Y}, w=${W}, h=${H}"
 
-# 出力ディレクトリ
-if [[ -z "$OUTDIR" ]]; then
-  OUTDIR="${HOME}/Desktop/KindleCaps_$(timestamp)"
-fi
-mkdir -p "$OUTDIR"
-echo "出力先: $OUTDIR"
+# 以降のクリックは、Kindleウィンドウ左上(WIN_X, WIN_Y)からの相対オフセットで実行
+# クリック1（起動直後のフォーカス用）: +93, +343
+CLICK1_X=$((WIN_X + 93))
+CLICK1_Y=$((WIN_Y + 343))
+# クリック2（リネーム後の復帰用）: +27, +41
+CLICK2_X=$((WIN_X + 27))
+CLICK2_Y=$((WIN_Y + 41))
 
 # 内部状態
 prev_hash=""
@@ -132,6 +144,22 @@ adjust_jpeg_quality() {
   sips -s format jpeg -s formatOptions "${quality}" "${input}" --out "${output}" >/dev/null 2>&1
 }
 
+# デバッグ用: 端末を点滅/ベルで通知
+blink_shell() {
+  tput flash >/dev/null 2>&1 || printf '\a' >/dev/null 2>&1 || true
+}
+
+# 指定座標へ移動してクリック
+move_and_click() {
+  local x="$1" y="$2"
+  echo "[DEBUG] move cursor -> ${x},${y}"
+  cliclick m:${x},${y} || true
+  blink_shell
+  sleep 0.5
+  echo "[DEBUG] click at     ${x},${y}"
+  cliclick c:${x},${y} || true
+}
+
 # ハッシュ計算（高速モード対応）
 hash_of_last_capture() {
   if (( FAST_HASH == 1 )); then
@@ -143,38 +171,99 @@ hash_of_last_capture() {
   fi
 }
 
-# メインループ
-while (( saved < MAX_SAVE )); do
-  # キャプチャ
-  screencapture -x -t jpg -R${X},${Y},${W},${H} "$tmp_jpg" || { echo "screencapture 失敗"; break; }
+# セッションをループ実行（Ctrl-C で中断）
+USER_OUTDIR="$OUTDIR"
+session=1
+while :; do
+  echo "=== セッション ${session} 開始 ==="
 
-  cur_hash="$(hash_of_last_capture)"
+  # 起動後Kindle書籍クリック この後DLが始まる想定（BASEから +93, +343）
+  move_and_click ${CLICK1_X} ${CLICK1_Y}
+  sleep 10 
+  # 起動後Kindle書籍クリック この後Kindleが開く想定（BASEから +93, +343）
+  move_and_click ${CLICK1_X} ${CLICK1_Y}
+  sleep 0.5
+  # 追加: さらに1秒待機後、ESC を送信　ダイアログを閉じる
+  sleep 1
+  osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
 
-  if [[ "$cur_hash" == "$prev_hash" && -n "$prev_hash" ]]; then
-    ((same_count++))
-    echo "重複検知: ${same_count}/${THRESHOLD}"
-    if (( same_count >= THRESHOLD )); then
-      echo "同一画像が連続で${THRESHOLD}回。終了します。"
-      break
+  # 出力ディレクトリ（未指定なら毎回タイムスタンプで作成）
+  if [[ -z "${USER_OUTDIR}" ]]; then
+    OUTDIR="${HOME}/Desktop/KindleCaps_$(timestamp)"
+  else
+    OUTDIR="${USER_OUTDIR}"
+  fi
+  mkdir -p "$OUTDIR"
+  echo "出力先: $OUTDIR"
+
+  # 状態リセット
+  prev_hash=""
+  same_count=0
+  saved=0
+
+  # キャプチャループ
+  while (( saved < MAX_SAVE )); do
+    screencapture -x -t jpg -R${X},${Y},${W},${H} "$tmp_jpg" || { echo "screencapture 失敗"; break; }
+
+    cur_hash="$(hash_of_last_capture)"
+
+    if [[ "$cur_hash" == "$prev_hash" && -n "$prev_hash" ]]; then
+      ((same_count++))
+      echo "重複検知: ${same_count}/${THRESHOLD}"
+      if (( same_count >= THRESHOLD )); then
+        echo "同一画像が連続で${THRESHOLD}回。終了します。"
+        break
+      fi
+    else
+      same_count=0
+      ((saved++))
+      out="${OUTDIR}/kindle_${saved}_$(timestamp).jpg"
+      adjust_jpeg_quality "$tmp_jpg" "$out" "$JPEG_QUALITY"
+      echo "[${saved}] 保存: $(basename "$out") (画質: ${JPEG_QUALITY})"
+    fi
+
+    # ページ送り（例: 49=スペース, 124=右矢印）
+    osascript -e "tell application \"System Events\" to key code ${KEYCODE}" >/dev/null 2>&1 || true
+
+    prev_hash="$cur_hash"
+    sleep "$INTERVAL"
+  done
+
+  echo "=== 完了: 保存 ${saved} 枚 ==="
+  afplay "levelup.mp3" >/dev/null 2>&1 & disown
+
+  sleep 2
+  echo "=== rename実行"
+  ./rename.sh
+
+  # リネーム後: ESC → 0.5s 待機 → BASEから +27, +41 をクリック → 1s 待機
+  osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+  sleep 0.5
+  move_and_click ${CLICK2_X} ${CLICK2_Y}
+  sleep 1
+
+  # トップ画面でリロードさせる
+  osascript -e 'tell application "System Events" to keystroke "r" using {command down}' >/dev/null 2>&1 || true
+  sleep 5
+
+  # リロード後の画面をOCRで確認し、対象メッセージがあれば終了
+  # 対象メッセージ: 「選択したフィルターに一致するアイテムがありません」
+  tmp_reload_png="$(mktemp -t kindle_reload_XXXXXX).png"
+  if screencapture -x -t png -R${X},${Y},${W},${H} "$tmp_reload_png" >/dev/null 2>&1; then
+    if [[ -x ./ocr ]]; then
+      if ./ocr "$tmp_reload_png" | grep -q 'アイテムがありません'; then
+        echo "OCR検出: 選択したフィルターに一致するアイテムがありません → 終了します。"
+        rm -f "$tmp_reload_png" >/dev/null 2>&1 || true
+        exit 0
+      fi
+    else
+      echo "警告: ./ocr が見つからないためOCRチェックをスキップします。" >&2
     fi
   else
-    same_count=0
-    ((saved++))
-    out="${OUTDIR}/kindle_${saved}_$(timestamp).jpg"
-    adjust_jpeg_quality "$tmp_jpg" "$out" "$JPEG_QUALITY"
-    echo "[${saved}] 保存: $(basename "$out") (画質: ${JPEG_QUALITY})"
+    echo "警告: リロード後のスクリーンショット取得に失敗しました。OCRチェックをスキップします。" >&2
   fi
+  rm -f "$tmp_reload_png" >/dev/null 2>&1 || true
 
-  # ページ送り（例: 49=スペース, 124=右矢印）
-  osascript -e "tell application \"System Events\" to key code ${KEYCODE}" >/dev/null 2>&1 || true
-
-  prev_hash="$cur_hash"
-  sleep "$INTERVAL"
+  echo "=== 次セッション準備完了（Ctrl-Cで終了）==="
+  session=$((session + 1))
 done
-
-echo "=== 完了: 保存 ${saved} 枚 ==="
-afplay "levelup.mp3" >/dev/null 2>&1 & disown
-
-sleep 2
-echo "=== rename実行"
-./rename.sh
