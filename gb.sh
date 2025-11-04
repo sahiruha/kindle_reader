@@ -127,9 +127,14 @@ CLICK1_Y=$((WIN_Y + 343))
 # クリック2（リネーム後の復帰用）: +27, +41
 CLICK2_X=$((WIN_X + 27))
 CLICK2_Y=$((WIN_Y + 41))
-# 「キャンセル」ボタン想定位置（Kindleウィンドウ右上から X:-50, Y:+93）
+# 「キャンセル」ボタン検出に ocr_find を優先的に利用。見つからない場合は右上近辺をフォールバッククリック。
+# フォールバック座標（Kindleウィンドウ右上から X:-50, Y:+93）
 CANCEL_X=$((WIN_X + WIN_W - 50))
 CANCEL_Y=$((WIN_Y + 93))
+
+# キャンセル押下のリトライ管理
+CANCEL_MAX_RETRY=10
+CANCEL_RETRY_COUNT=0   # 0回目はオフセット0、2回目: -10、以降 -10 ずつ
 
 # 内部状態
 prev_hash=""
@@ -182,24 +187,139 @@ session=1
 while :; do
   echo "=== セッション ${session} 開始 ==="
 
-  # セッション開始時: 画面OCRで「キャンセル」を検出したら右上オフセット位置をクリック
-  tmp_cancel_png="$(mktemp -t kindle_cancel_XXXXXX).png"
-  if screencapture -x -t png -R${X},${Y},${W},${H} "$tmp_cancel_png" >/dev/null 2>&1; then
+  # セッション開始時の画面をOCRで確認し、対象メッセージがあれば即終了（暴走防止）
+  # 対象メッセージ: 「選択したフィルターに一致するアイテムがありません」
+  tmp_session_png="$(mktemp -t kindle_session_XXXXXX).png"
+  echo "[DEBUG][OCR] session-start: capture region x=${X},y=${Y},w=${W},h=${H} -> ${tmp_session_png}"
+  if screencapture -x -t png -R${X},${Y},${W},${H} "$tmp_session_png" >/dev/null 2>&1; then
     if [[ -x ./ocr ]]; then
-      if ./ocr "$tmp_cancel_png" | grep -q 'キャンセル'; then
-        echo "OCR検出: キャンセル → 指定位置をクリックします"
-        move_and_click ${CANCEL_X} ${CANCEL_Y}
-        sleep 0.5
-        # キャンセルを処理したらセッション先頭に戻る
-        rm -f "$tmp_cancel_png" >/dev/null 2>&1 || true
-        echo "キャンセル処理: セッションをリトライします"
-        continue
+      echo "[DEBUG][OCR] session-start: run ./ocr on ${tmp_session_png} (strict match)"
+      # 厳密一致を優先し、念のため部分一致も許容
+      if ./ocr "$tmp_session_png" | grep -q '選択したフィルターに一致するアイテムがありません'; then
+        echo "OCR検出(セッション開始時): 選択したフィルターに一致するアイテムがありません → 終了します。"
+        rm -f "$tmp_session_png" >/dev/null 2>&1 || true
+        exit 0
+      elif ./ocr "$tmp_session_png" | grep -q 'アイテムがありません'; then
+        echo "[DEBUG][OCR] session-start: run ./ocr on ${tmp_session_png} (partial match)"
+        echo "OCR検出(セッション開始時・部分一致): 選択したフィルターに一致するアイテムがありません → 終了します。"
+        rm -f "$tmp_session_png" >/dev/null 2>&1 || true
+        exit 0
       fi
     else
-      echo "警告: ./ocr が見つからないためキャンセル判定をスキップします。" >&2
+      echo "警告: ./ocr が見つからないためOCRチェックをスキップします。" >&2
+    fi
+  else
+    echo "警告: セッション開始時のスクリーンショット取得に失敗しました。OCRチェックをスキップします。" >&2
+  fi
+  rm -f "$tmp_session_png" >/dev/null 2>&1 || true
+
+  # セッション開始時: 画面OCRで「キャンセル」を検出したらクリック
+  tmp_cancel_png="$(mktemp -t kindle_cancel_XXXXXX).png"
+  echo "[DEBUG][OCR] cancel: capture region x=${X},y=${Y},w=${W},h=${H} -> ${tmp_cancel_png}"
+  if screencapture -x -t png -R${X},${Y},${W},${H} "$tmp_cancel_png" >/dev/null 2>&1; then
+    did_click=0
+    # 最大リトライ数を超えたら終了
+    if (( CANCEL_RETRY_COUNT >= CANCEL_MAX_RETRY )); then
+      echo "キャンセル処理が${CANCEL_MAX_RETRY}回連続で失敗しました。終了します。"
+      rm -f "$tmp_cancel_png" >/dev/null 2>&1 || true
+      exit 1
+    fi
+    # 今回適用するY方向オフセット（2回目: -10, 以降 -10 ずつ）
+    Y_OFFSET=$(( -10 * CANCEL_RETRY_COUNT ))
+    if [[ -x ./ocr_find ]]; then
+      echo "[DEBUG][OCR] cancel: run ./ocr_find 'キャンセル' on ${tmp_cancel_png}"
+      # ./ocr_find は JSON を返す。matches[0].center.{x,y} を取り、キャプチャ領域の左上 (X,Y) を足して絶対座標に。
+      json_out="$(./ocr_find "$tmp_cancel_png" "キャンセル" 2>/dev/null || true)"
+      if command -v python3 >/dev/null 2>&1; then
+        POS="$(printf "%s" "$json_out" | python3 - <<'PY'
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    m = data.get('matches') or []
+    if m:
+        c = m[0].get('center') or {}
+        x = c.get('x'); y = c.get('y')
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            print(f"{int(round(x))} {int(round(y))}")
+except Exception:
+    pass
+PY
+)"
+        read -r REL_CX REL_CY <<< "${POS:-}"
+        if [[ -z "${REL_CX:-}" || -z "${REL_CY:-}" ]]; then
+          echo "[DEBUG][OCR] cancel: center not found in ocr_find result"
+        else
+          echo "[DEBUG][OCR] cancel: center parsed REL=${REL_CX},${REL_CY} ABS=$(( X + REL_CX )),$(( Y + REL_CY ))"
+        fi
+        if [[ -n "${REL_CX:-}" && -n "${REL_CY:-}" ]]; then
+          ABS_CX=$(( X + REL_CX ))
+          ABS_CY=$(( Y + REL_CY ))
+          ADJ_CY=$(( ABS_CY + Y_OFFSET ))
+          echo "OCR検出(ocr_find): キャンセル center=${REL_CX},${REL_CY} → click=${ABS_CX},${ADJ_CY} (offsetY=${Y_OFFSET}, try=$((CANCEL_RETRY_COUNT+1))/${CANCEL_MAX_RETRY})"
+          move_and_click ${ABS_CX} ${ADJ_CY}
+          sleep 0.5
+          did_click=1
+        fi
+      else
+        echo "警告: python3 が見つからないため ocr_find の結果を解析できません。フォールバック判定に切替えます。" >&2
+      fi
+    fi
+
+    if (( did_click == 0 )); then
+      # フォールバック: ./ocr が使える場合は検出のみ行い、既定位置をクリック
+      if [[ -x ./ocr ]]; then
+        echo "[DEBUG][OCR] cancel: run ./ocr on ${tmp_cancel_png}"
+        if ./ocr "$tmp_cancel_png" | grep -q 'キャンセル'; then
+          # 参考情報として、可能なら ocr_find での中心座標も出力
+          EXTRA_INFO=""
+          if [[ -x ./ocr_find ]] && command -v python3 >/dev/null 2>&1; then
+            echo "[DEBUG][OCR] cancel: run ./ocr_find (for info) 'キャンセル' on ${tmp_cancel_png}"
+            jf_out="$(./ocr_find "$tmp_cancel_png" "キャンセル" 2>/dev/null || true)"
+            read -r J_CX J_CY <<< "$(printf "%s" "$jf_out" | python3 - <<'PY'
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    m = data.get('matches') or []
+    if m:
+        c = m[0].get('center') or {}
+        x = c.get('x'); y = c.get('y')
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            print(f"{int(round(x))} {int(round(y))}")
+except Exception:
+    pass
+PY
+)"
+            if [[ -n "${J_CX:-}" && -n "${J_CY:-}" ]]; then
+              EXTRA_INFO=" (ocr_find center=${J_CX},${J_CY} abs=$((X+J_CX)),$((Y+J_CY)))"
+              echo "[DEBUG][OCR] cancel: info center REL=${J_CX},${J_CY} ABS=$((X+J_CX)),$((Y+J_CY))"
+            fi
+          fi
+          ADJ_CANCEL_Y=$(( CANCEL_Y + Y_OFFSET ))
+          echo "OCR検出(ocr): キャンセル → 既定位置をクリックします${EXTRA_INFO} (click=${CANCEL_X},${ADJ_CANCEL_Y}, offsetY=${Y_OFFSET}, try=$((CANCEL_RETRY_COUNT+1))/${CANCEL_MAX_RETRY})"
+          move_and_click ${CANCEL_X} ${ADJ_CANCEL_Y}
+          sleep 0.5
+          did_click=1
+        fi
+      else
+        echo "警告: ./ocr が見つからないためキャンセル判定をスキップします。" >&2
+      fi
+    fi
+
+    if (( did_click == 1 )); then
+      # キャンセルを処理したらセッション先頭に戻る
+      rm -f "$tmp_cancel_png" >/dev/null 2>&1 || true
+      CANCEL_RETRY_COUNT=$((CANCEL_RETRY_COUNT + 1))
+      echo "キャンセル処理: セッションをリトライします (retry=${CANCEL_RETRY_COUNT}/${CANCEL_MAX_RETRY})"
+      continue
     fi
   fi
   rm -f "$tmp_cancel_png" >/dev/null 2>&1 || true
+
+  # ここまで到達 = 今回はキャンセル検出が無かった → リトライカウンタをリセット
+  if (( CANCEL_RETRY_COUNT > 0 )); then
+    echo "キャンセル検出なし: リトライカウンタをリセットします"
+    CANCEL_RETRY_COUNT=0
+  fi
 
   # 起動後Kindle書籍クリック この後DLが始まる想定（BASEから +93, +343）
   move_and_click ${CLICK1_X} ${CLICK1_Y}
@@ -273,10 +393,18 @@ while :; do
   # リロード後の画面をOCRで確認し、対象メッセージがあれば終了
   # 対象メッセージ: 「選択したフィルターに一致するアイテムがありません」
   tmp_reload_png="$(mktemp -t kindle_reload_XXXXXX).png"
+  echo "[DEBUG][OCR] reload: capture region x=${X},y=${Y},w=${W},h=${H} -> ${tmp_reload_png}"
   if screencapture -x -t png -R${X},${Y},${W},${H} "$tmp_reload_png" >/dev/null 2>&1; then
     if [[ -x ./ocr ]]; then
-      if ./ocr "$tmp_reload_png" | grep -q 'アイテムがありません'; then
+      echo "[DEBUG][OCR] reload: run ./ocr on ${tmp_reload_png} (strict match)"
+      # 厳密一致を優先し、念のため部分一致も許容
+      if ./ocr "$tmp_reload_png" | grep -q '選択したフィルターに一致するアイテムがありません'; then
         echo "OCR検出: 選択したフィルターに一致するアイテムがありません → 終了します。"
+        rm -f "$tmp_reload_png" >/dev/null 2>&1 || true
+        exit 0
+      elif ./ocr "$tmp_reload_png" | grep -q 'アイテムがありません'; then
+        echo "[DEBUG][OCR] reload: run ./ocr on ${tmp_reload_png} (partial match)"
+        echo "OCR検出(部分一致): 選択したフィルターに一致するアイテムがありません → 終了します。"
         rm -f "$tmp_reload_png" >/dev/null 2>&1 || true
         exit 0
       fi
