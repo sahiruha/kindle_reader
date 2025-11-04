@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 from dotenv import load_dotenv
 import re
 import shutil
@@ -7,11 +8,26 @@ import subprocess
 import shlex
 import requests
 
+try:
+    from PIL import Image
+    try:
+        _RESAMPLE_LANCZOS = Image.Resampling.LANCZOS  # Pillow>=10
+    except AttributeError:  # Pillow<10 fallback
+        _RESAMPLE_LANCZOS = Image.LANCZOS
+except ImportError:  # Pillow が無い場合は後続で検知
+    Image = None  # type: ignore[assignment]
+    _RESAMPLE_LANCZOS = None  # type: ignore[assignment]
+
 # 1. 環境変数の読み込み（ローカル実行向け）
 load_dotenv()
 
 # ドライラン指定（環境変数 or 引数）
 DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
+RECOMMENDATION_BANNER_PHRASE = "この本をおすすめします"
+_CROP_LEFT = 466
+_CROP_TOP = 144
+_CROP_RIGHT = 904
+_CROP_BOTTOM = 189
 
 def _debug(msg: str):
     if DRY_RUN:
@@ -83,6 +99,54 @@ def run_ocr(image_path: str, mode: str = "auto", langs: str = "ja-JP,en-US") -> 
     except subprocess.CalledProcessError as e:
         err = (e.stderr or "").strip()
         raise RuntimeError(f"OCRの実行に失敗しました: {err}")
+
+
+def _crop_recommendation_title_region(image_path: str) -> str | None:
+    """おすすめ促進バナーが出た場合に、タイトルが表示される領域を切り出して一時ファイルで返す。"""
+    if Image is None:
+        print("警告: Pillow がインポートできないためタイトル領域の切り出しをスキップします。")
+        return None
+    try:
+        with Image.open(image_path) as img:
+            width, height = img.size
+            left = min(max(_CROP_LEFT, 0), width)
+            top = min(max(_CROP_TOP, 0), height)
+            right = min(max(_CROP_RIGHT, left), width)
+            bottom = min(max(_CROP_BOTTOM, top), height)
+            if right <= left or bottom <= top:
+                print("警告: 指定の切り出し領域が画像と交差しません。")
+                return None
+            cropped = img.crop((left, top, right, bottom)).convert("RGB")
+            # OCR 精度向上のため 2 倍に拡大
+            if _RESAMPLE_LANCZOS is not None:
+                cropped = cropped.resize((cropped.width * 2, cropped.height * 2), _RESAMPLE_LANCZOS)
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+            tmp_path = tmp.name
+            tmp.close()
+            cropped.save(tmp_path, format="PNG")
+            return tmp_path
+    except Exception as exc:
+        print(f"警告: タイトル領域の切り出しに失敗しました: {exc}")
+        return None
+
+
+def _extract_recommendation_banner_title(image_path: str) -> str | None:
+    """おすすめバナー時にタイトル領域を再OCRしてタイトル候補を取得する。"""
+    tmp_path = _crop_recommendation_title_region(image_path)
+    if not tmp_path:
+        return None
+    try:
+        cropped_text = run_ocr(tmp_path, mode="auto", langs="ja-JP,en-US")
+    finally:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+    cropped_text = (cropped_text or "").strip()
+    if not cropped_text:
+        return None
+    # タイトルらしい最初の行を採用
+    return cropped_text.splitlines()[0].strip()
 
 
 def _first_n_lines(text: str, n: int = 3) -> str:
@@ -196,10 +260,24 @@ def rename_directory_with_book_title(directory_path):
         image_path = os.path.join(directory_path, latest_file)
         print(f"処理対象ファイル: {latest_file}")
         
-        # OCR -> ローカルLLMでタイトル抽出
+        # OCR -> タイトル抽出
         ocr_text = run_ocr(image_path, mode="auto", langs="ja-JP,en-US")
-        book_title = extract_book_title_local(ocr_text)
-        print(f"抽出されたタイトル: {book_title}")
+        book_title: str | None = None
+        used_banner_title = False
+        if RECOMMENDATION_BANNER_PHRASE in ocr_text:
+            print("情報: 「この本をおすすめします」バナーを検出したためタイトル領域を再OCRします。")
+            banner_title = _extract_recommendation_banner_title(image_path)
+            if banner_title:
+                book_title = banner_title
+                used_banner_title = True
+            else:
+                print("警告: タイトル領域の再OCRに失敗したため従来ロジックを使用します。")
+        if not book_title:
+            book_title = extract_book_title_local(ocr_text)
+        if used_banner_title:
+            print(f"抽出されたタイトル(再OCR): {book_title}")
+        else:
+            print(f"抽出されたタイトル: {book_title}")
         
         if not book_title:
             raise ValueError("書籍タイトルを抽出できませんでした")
