@@ -144,8 +144,11 @@ def _extract_recommendation_banner_title(image_path: str) -> str | None:
     cropped_text = (cropped_text or "").strip()
     if not cropped_text:
         return None
-    # タイトルらしい最初の行を採用
-    return cropped_text.splitlines()[0].strip()
+    # OCR で得られた全行を結合してタイトル候補とする
+    joined = "".join(line.strip() for line in cropped_text.splitlines())
+    if not joined:
+        return None
+    return joined
 
 
 def _first_n_lines(text: str, n: int = 3) -> str:
