@@ -24,9 +24,8 @@ load_dotenv()
 # ドライラン指定（環境変数 or 引数）
 DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
 RECOMMENDATION_BANNER_PHRASE = "この本をおすすめします"
-_CROP_LEFT = 466
+_CROP_LEFT = 0
 _CROP_TOP = 144
-_CROP_RIGHT = 904
 _CROP_BOTTOM = 189
 
 def _debug(msg: str):
@@ -109,9 +108,9 @@ def _crop_recommendation_title_region(image_path: str) -> str | None:
     try:
         with Image.open(image_path) as img:
             width, height = img.size
-            left = min(max(_CROP_LEFT, 0), width)
+            left = 0
             top = min(max(_CROP_TOP, 0), height)
-            right = min(max(_CROP_RIGHT, left), width)
+            right = width
             bottom = min(max(_CROP_BOTTOM, top), height)
             if right <= left or bottom <= top:
                 print("警告: 指定の切り出し領域が画像と交差しません。")
