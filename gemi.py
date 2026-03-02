@@ -24,9 +24,8 @@ load_dotenv()
 # ドライラン指定（環境変数 or 引数）
 DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
 RECOMMENDATION_BANNER_PHRASE = "この本をおすすめします"
-_CROP_LEFT = 0
-_CROP_TOP = 144
-_CROP_BOTTOM = 189
+_CROP_CENTER_WIDTH = 553
+_CROP_TOP = 100
 
 def _debug(msg: str):
     if DRY_RUN:
@@ -108,10 +107,11 @@ def _crop_recommendation_title_region(image_path: str) -> str | None:
     try:
         with Image.open(image_path) as img:
             width, height = img.size
-            left = 0
+            crop_width = min(_CROP_CENTER_WIDTH, width)
+            left = max((width - crop_width) // 2, 0)
+            right = min(left + crop_width, width)
             top = min(max(_CROP_TOP, 0), height)
-            right = width
-            bottom = min(max(_CROP_BOTTOM, top), height)
+            bottom = height
             if right <= left or bottom <= top:
                 print("警告: 指定の切り出し領域が画像と交差しません。")
                 return None
@@ -148,6 +148,9 @@ def _extract_recommendation_banner_title(image_path: str) -> str | None:
     joined = "".join(line.strip() for line in cropped_text.splitlines())
     if not joined:
         return None
+    idx = joined.find("総合評価")
+    if idx != -1:
+        joined = joined[:idx].strip()
     return joined
 
 
@@ -167,8 +170,7 @@ def extract_book_title_local(ocr_text: str, model: str | None = None) -> str:
     # 厳格な出力フォーマットを指定（<<TITLE>>...<<END>> のみ）
     prompt = (
         "あなたは書籍タイトル抽出器です。"
-        "次のOCRテキスト（先頭10行）から、書籍の正式なタイトルのみを1行で日本語で返してください。"
-        "副題・キャッチコピー・著者名・出版社・説明文は含めないでください。"
+        "タイトルを抽出して１行でアウトプットして"
         "--- OCR ---\n" + ocr_head + "\n---\n"
     )
 
@@ -248,6 +250,27 @@ def sanitize_filename(title):
     # 先頭と末尾の空白を削除
     return title.strip()
 
+
+def extract_title_from_image(image_path: str) -> tuple[str, bool]:
+    """単一画像からタイトルを抽出して返す。戻り値は (タイトル, バナー再OCR使用有無)。"""
+    ocr_text = run_ocr(image_path, mode="auto", langs="ja-JP,en-US")
+    book_title: str | None = None
+    used_banner_title = False
+    if RECOMMENDATION_BANNER_PHRASE in ocr_text:
+        print("情報: 「この本をおすすめします」バナーを検出したためタイトル領域を再OCRします。")
+        banner_title = _extract_recommendation_banner_title(image_path)
+        if banner_title:
+            book_title = banner_title
+            used_banner_title = True
+        else:
+            print("警告: タイトル領域の再OCRに失敗したため従来ロジックを使用します。")
+    if not book_title:
+        book_title = extract_book_title_local(ocr_text)
+    if not book_title:
+        raise ValueError("書籍タイトルを抽出できませんでした")
+    return book_title, used_banner_title
+
+
 def rename_directory_with_book_title(directory_path):
     """ディレクトリ内の最新kindleファイルからタイトルを抽出し、ディレクトリをリネーム"""
     try:
@@ -263,24 +286,12 @@ def rename_directory_with_book_title(directory_path):
         print(f"処理対象ファイル: {latest_file}")
         
         # OCR -> タイトル抽出
-        ocr_text = run_ocr(image_path, mode="auto", langs="ja-JP,en-US")
-        book_title: str | None = None
-        used_banner_title = False
-        if RECOMMENDATION_BANNER_PHRASE in ocr_text:
-            print("情報: 「この本をおすすめします」バナーを検出したためタイトル領域を再OCRします。")
-            banner_title = _extract_recommendation_banner_title(image_path)
-            if banner_title:
-                book_title = banner_title
-                used_banner_title = True
-            else:
-                print("警告: タイトル領域の再OCRに失敗したため従来ロジックを使用します。")
-        if not book_title:
-            book_title = extract_book_title_local(ocr_text)
+        book_title, used_banner_title = extract_title_from_image(image_path)
         if used_banner_title:
             print(f"抽出されたタイトル(再OCR): {book_title}")
         else:
             print(f"抽出されたタイトル: {book_title}")
-        
+
         if not book_title:
             raise ValueError("書籍タイトルを抽出できませんでした")
         
@@ -399,14 +410,31 @@ def main():
     if args and args[0] in ("--dry-run", "-n"):
         DRY_RUN = True
         args = args[1:]
-    # 第1引数からディレクトリパスを取得
+    # 第1引数からターゲットパスを取得
     if len(args) < 1:
-        print("使用方法: python gemi.py [--dry-run|-n] <ディレクトリパス>")
+        print("使用方法: python gemi.py [--dry-run|-n] <ディレクトリまたはPNGファイル>")
         sys.exit(1)
-    target_directory = args[0]
-    
+    target_path = args[0]
+
+    if os.path.isfile(target_path):
+        ext = os.path.splitext(target_path)[1].lower()
+        if ext in (".png", ".jpg", ".jpeg"):
+            try:
+                book_title, used_banner_title = extract_title_from_image(target_path)
+                if used_banner_title:
+                    print(f"抽出されたタイトル(再OCR): {book_title}")
+                else:
+                    print(f"抽出されたタイトル: {book_title}")
+                return 0
+            except Exception as e:
+                print(f"タイトル抽出に失敗しました: {e}")
+                return 1
+        else:
+            print(f"サポートされていないファイル拡張子です: {ext}")
+            return 1
+
     try:
-        new_path = rename_directory_with_book_title(target_directory)
+        new_path = rename_directory_with_book_title(target_path)
         if DRY_RUN:
             print(f"処理完了(ドライラン): {new_path}")
         else:

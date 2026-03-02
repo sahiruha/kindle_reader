@@ -1,0 +1,22 @@
+# 秘匿情報
+.env
+.envrc
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+venv/
+
+# ビルド済みバイナリ
+ocr
+ocr_find
+
+# フォント・メディア（大容量）
+*.ttf
+*.mp3
+
+# アーカイブ
+*.zip

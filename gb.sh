@@ -16,6 +16,8 @@ KEYCODE=49           # -k: ページ送りに使う key code（124 = 右矢印, 
 TRIM=0               # -c: キャプチャ領域を四方からトリムするピクセル数（例 20）
 THUMB_MAX=128        # サムネイル最大辺(px) （高速ハッシュ時）
 JPEG_QUALITY=70      # -q: JPEG画質 (1-100, default ${JPEG_QUALITY})
+MEASURE_ONLY=0       # -m: スクショ計測後、そのまま最終ページまでキャプチャして終了
+BOOK_MODE=0          # -b: 書籍を開いている前提でキャプチャ〜ページ送りのみを実行
 
 usage() {
   cat <<USAGE
@@ -28,10 +30,12 @@ usage() {
   -k: ページ送り key code (default ${KEYCODE})
   -c: キャプチャ領域を四方からトリムする px (default ${TRIM})
   -q: JPEG画質 (1-100, default ${JPEG_QUALITY})
+  -m: スクショサイズ計測後、同じ領域で最終ページまでキャプチャして終了
+  -b: 書籍オープン済み前提でキャプチャとページ送りのみ実行（ライブラリ戻り/renameを省略）
 USAGE
 }
 
-while getopts "n:t:i:o:fk:c:q:h" opt; do
+while getopts "n:t:i:o:fk:c:q:hmb" opt; do
   case "$opt" in
     n) MAX_SAVE="${OPTARG}" ;;
     t) THRESHOLD="${OPTARG}" ;;
@@ -41,6 +45,8 @@ while getopts "n:t:i:o:fk:c:q:h" opt; do
     k) KEYCODE="${OPTARG}" ;;
     c) TRIM="${OPTARG}" ;;
     q) JPEG_QUALITY="${OPTARG}" ;;
+    m) MEASURE_ONLY=1 ;;
+    b) BOOK_MODE=1 ;;
     h) usage; exit 0 ;;
   esac
 done
@@ -54,7 +60,13 @@ fi
 timestamp() { date +%Y%m%d_%H%M%S; }
 
 echo "=== Kindle自動スクリーンショット開始 ==="
-echo "設定: MAX_SAVE=${MAX_SAVE}, THRESHOLD=${THRESHOLD}, INTERVAL=${INTERVAL}, FAST_HASH=${FAST_HASH}, KEYCODE=${KEYCODE}, TRIM=${TRIM}, JPEG_QUALITY=${JPEG_QUALITY}"
+echo "設定: MAX_SAVE=${MAX_SAVE}, THRESHOLD=${THRESHOLD}, INTERVAL=${INTERVAL}, FAST_HASH=${FAST_HASH}, KEYCODE=${KEYCODE}, TRIM=${TRIM}, JPEG_QUALITY=${JPEG_QUALITY}, MEASURE_ONLY=${MEASURE_ONLY}, BOOK_MODE=${BOOK_MODE}"
+if (( MEASURE_ONLY == 1 )); then
+  echo "モード: スクショサイズ計測→最終ページまでキャプチャして終了"
+fi
+if (( BOOK_MODE == 1 )); then
+  echo "モード: 書籍オープン済み前提でキャプチャ＆ページ送りのみ実施"
+fi
 
 # Kindle を前面に
 open -a "Amazon Kindle" || true
@@ -119,6 +131,30 @@ if (( TRIM > 0 )); then
 fi
 
 echo "領域: x=${X}, y=${Y}, w=${W}, h=${H}"
+
+# 計測モード: 現在のキャプチャ設定で一度だけスクリーンショットを撮ってサイズを表示し、その後キャプチャを続行
+if (( MEASURE_ONLY == 1 )); then
+  if [[ -z "${OUTDIR}" ]]; then
+    MEASURE_PATH="$(mktemp -t kindle_measure_XXXXXX).jpg"
+  else
+    mkdir -p "${OUTDIR}"
+    MEASURE_PATH="${OUTDIR}/kindle_measure_$(timestamp).jpg"
+  fi
+  echo "計測スクショ取得中: ${MEASURE_PATH}"
+  if screencapture -x -t jpg -R${X},${Y},${W},${H} "${MEASURE_PATH}"; then
+    if stat -f%z "${MEASURE_PATH}" >/dev/null 2>&1; then
+      BYTES="$(stat -f%z "${MEASURE_PATH}")"
+    else
+      BYTES="$(stat -c%s "${MEASURE_PATH}")"
+    fi
+    HUMAN="$(du -h "${MEASURE_PATH}" | awk '{print $1}')"
+    echo "計測結果: 画像サイズ=${W}x${H}, ファイルサイズ=${BYTES} bytes (${HUMAN})"
+    echo "計測完了。この領域でキャプチャを開始し、最終ページまで進んだら終了します。"
+  else
+    echo "エラー: 計測スクショの取得に失敗しました。" >&2
+    exit 1
+  fi
+fi
 
 # 以降のクリックは、Kindleウィンドウ左上(WIN_X, WIN_Y)からの相対オフセットで実行
 # クリック1（起動直後のフォーカス用）: +93, +343
@@ -321,15 +357,19 @@ PY
     CANCEL_RETRY_COUNT=0
   fi
 
-  # 起動後Kindle書籍クリック この後DLが始まる想定（BASEから +93, +343）
-  move_and_click ${CLICK1_X} ${CLICK1_Y}
-  sleep 10 
-  # 起動後Kindle書籍クリック この後Kindleが開く想定（BASEから +93, +343）
-  move_and_click ${CLICK1_X} ${CLICK1_Y}
-  sleep 0.5
-  # 追加: さらに1秒待機後、ESC を送信　ダイアログを閉じる
-  sleep 1
-  osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+  if (( BOOK_MODE == 0 )); then
+    # 起動後Kindle書籍クリック この後DLが始まる想定（BASEから +93, +343）
+    move_and_click ${CLICK1_X} ${CLICK1_Y}
+    sleep 10 
+    # 起動後Kindle書籍クリック この後Kindleが開く想定（BASEから +93, +343）
+    move_and_click ${CLICK1_X} ${CLICK1_Y}
+    sleep 0.5
+    # 追加: さらに1秒待機後、ESC を送信　ダイアログを閉じる
+    sleep 1
+    osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+  else
+    echo "書籍モード: 本が開かれている前提でライブラリ操作をスキップします。"
+  fi
 
   # 出力ディレクトリ（未指定なら毎回タイムスタンプで作成）
   if [[ -z "${USER_OUTDIR}" ]]; then
@@ -375,6 +415,16 @@ PY
 
   echo "=== 完了: 保存 ${saved} 枚 ==="
   afplay "levelup.mp3" >/dev/null 2>&1 & disown
+
+  if (( MEASURE_ONLY == 1 )); then
+    echo "計測モード(-m): 最終ページに到達したため終了します。"
+    exit 0
+  fi
+
+  if (( BOOK_MODE == 1 )); then
+    echo "書籍モード: 1セッションで終了します。"
+    exit 0
+  fi
 
   sleep 2
   echo "=== rename実行"
